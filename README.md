@@ -14,3 +14,4 @@ cp .env.example .env      # fill in values
 npx prisma validate && npx prisma migrate dev --name init
 ```
 # MasjidPay
+# MasjidPay
