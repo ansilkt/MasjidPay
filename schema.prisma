@@ -1,0 +1,310 @@
+// MasjidPay – Phase 1 schema (UNVALIDATED: run `npx prisma validate` locally)
+// Conventions:
+//  * Money = Int in paise (minor units). Never floats.
+//  * Every tenant-owned table carries masjidId; all queries must filter by it.
+//  * Financial rows are never deleted: use status + FinancialAdjustment reversals.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  COLLECTOR
+  MEMBER
+}
+
+enum MemberStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum ContributionStatus {
+  PENDING
+  PARTIAL
+  PAID
+  WAIVED
+}
+
+enum PaymentMethod {
+  CASH
+  ONLINE
+}
+
+enum PaymentStatus {
+  PENDING    // online order created, not yet server-verified
+  SUCCESS
+  FAILED
+  REVERSED   // set only via a REVERSAL adjustment
+}
+
+enum AdjustmentType {
+  REVERSAL
+  WAIVER
+  CORRECTION
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  phone         String?
+  name          String
+  passwordHash  String   // argon2id / bcrypt hash only
+  isActive      Boolean  @default(true)
+  failedLogins  Int      @default(0)
+  lockedUntil   DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  memberships   MasjidMembership[]
+  sessions      Session[]
+  resetTokens   PasswordResetToken[]
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique   // store hash of session token, not the token
+  expiresAt  DateTime
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Masjid {
+  id               String   @id @default(cuid())
+  name             String
+  address          String
+  phone            String?
+  slug             String   @unique
+  receiptPrefix    String   @default("RCT")
+  nextReceiptSeq   Int      @default(1)   // incremented inside a transaction
+  nextMemberSeq    Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  memberships      MasjidMembership[]
+  members          Member[]
+  settings         ContributionSetting[]
+  contributions    MonthlyContribution[]
+  payments         Payment[]
+  allocations      PaymentAllocation[]
+  receipts         Receipt[]
+  assignments      CollectorAssignment[]
+  adjustments      FinancialAdjustment[]
+  auditLogs        AuditLog[]
+}
+
+// A user's role inside one masjid. A user may belong to several masjids.
+model MasjidMembership {
+  id        String   @id @default(cuid())
+  masjidId  String
+  userId    String
+  role      Role
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  masjid    Masjid   @relation(fields: [masjidId], references: [id])
+  user      User     @relation(fields: [userId], references: [id])
+  assignments CollectorAssignment[]
+  payments  Payment[] @relation("CollectedBy")
+
+  @@unique([masjidId, userId])
+  @@index([masjidId, role])
+}
+
+model Member {
+  id                 String       @id @default(cuid())
+  masjidId           String
+  memberCode         String       // e.g. MP-0001, unique per masjid
+  userId             String?      // set when the member has a login
+  fullName           String
+  phone              String?
+  address            String?
+  houseName          String?
+  monthlyAmount      Int          // paise; current individual amount
+  joinedOn           DateTime     @db.Date
+  status             MemberStatus @default(ACTIVE)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  masjid        Masjid                @relation(fields: [masjidId], references: [id])
+  contributions MonthlyContribution[]
+  payments      Payment[]
+  assignments   CollectorAssignment[]
+
+  @@unique([masjidId, memberCode])
+  @@index([masjidId, status])
+  @@index([masjidId, fullName])
+  @@index([masjidId, phone])
+}
+
+// Versioned default amount. New row per change; old rows are never edited.
+model ContributionSetting {
+  id            String   @id @default(cuid())
+  masjidId      String
+  defaultAmount Int      // paise
+  effectiveFrom DateTime @db.Date  // first day of the month it applies from
+  createdById   String
+  createdAt     DateTime @default(now())
+
+  masjid        Masjid   @relation(fields: [masjidId], references: [id])
+
+  @@unique([masjidId, effectiveFrom])
+}
+
+// One row per member per month. amountDue is a SNAPSHOT: later setting
+// changes never touch it.
+model MonthlyContribution {
+  id         String             @id @default(cuid())
+  masjidId   String
+  memberId   String
+  year       Int
+  month      Int                // 1-12
+  amountDue  Int                // paise, frozen at generation time
+  amountPaid Int                @default(0)  // cache; maintained in the same tx as allocations
+  status     ContributionStatus @default(PENDING)
+  createdAt  DateTime           @default(now())
+  updatedAt  DateTime           @updatedAt
+
+  masjid      Masjid              @relation(fields: [masjidId], references: [id])
+  member      Member              @relation(fields: [memberId], references: [id])
+  allocations PaymentAllocation[]
+  adjustments FinancialAdjustment[]
+
+  @@unique([memberId, year, month])   // prevents duplicate month records
+  @@index([masjidId, year, month, status])
+  @@index([masjidId, memberId])
+}
+
+model Payment {
+  id               String        @id @default(cuid())
+  masjidId         String
+  memberId         String
+  amount           Int           // paise
+  method           PaymentMethod
+  status           PaymentStatus @default(SUCCESS)
+  paidAt           DateTime
+  collectedById    String?       // MasjidMembership id (cash)
+  idempotencyKey   String?       // protects against double submit
+  razorpayOrderId  String?       @unique
+  razorpayPaymentId String?      @unique
+  createdAt        DateTime      @default(now())
+
+  masjid       Masjid             @relation(fields: [masjidId], references: [id])
+  member       Member             @relation(fields: [memberId], references: [id])
+  collectedBy  MasjidMembership?  @relation("CollectedBy", fields: [collectedById], references: [id])
+  allocations  PaymentAllocation[]
+  receipt      Receipt?
+  adjustments  FinancialAdjustment[]
+
+  @@unique([masjidId, idempotencyKey])
+  @@index([masjidId, paidAt])
+  @@index([masjidId, memberId])
+  @@index([masjidId, collectedById, paidAt])
+}
+
+// Splits one payment across one or more months (partial, advance, back-dated).
+// Invariant: SUM(allocations.amount) == payment.amount.
+model PaymentAllocation {
+  id             String   @id @default(cuid())
+  masjidId       String
+  paymentId      String
+  contributionId String
+  amount         Int      // paise
+  createdAt      DateTime @default(now())
+
+  masjid       Masjid              @relation(fields: [masjidId], references: [id])
+  payment      Payment             @relation(fields: [paymentId], references: [id])
+  contribution MonthlyContribution @relation(fields: [contributionId], references: [id])
+
+  @@unique([paymentId, contributionId])
+  @@index([masjidId, contributionId])
+}
+
+model Receipt {
+  id        String   @id @default(cuid())
+  masjidId  String
+  paymentId String   @unique
+  number    String   // e.g. RCT-2026-000123
+  issuedAt  DateTime @default(now())
+
+  masjid    Masjid   @relation(fields: [masjidId], references: [id])
+  payment   Payment  @relation(fields: [paymentId], references: [id])
+
+  @@unique([masjidId, number])
+}
+
+model CollectorAssignment {
+  id           String   @id @default(cuid())
+  masjidId     String
+  collectorId  String   // MasjidMembership id with role COLLECTOR
+  memberId     String
+  createdAt    DateTime @default(now())
+
+  masjid    Masjid           @relation(fields: [masjidId], references: [id])
+  collector MasjidMembership @relation(fields: [collectorId], references: [id])
+  member    Member           @relation(fields: [memberId], references: [id])
+
+  @@unique([collectorId, memberId])
+  @@index([masjidId, memberId])
+}
+
+// Corrections never edit the original row; they add a record here.
+model FinancialAdjustment {
+  id             String         @id @default(cuid())
+  masjidId       String
+  type           AdjustmentType
+  paymentId      String?
+  contributionId String?
+  amount         Int            // paise
+  reason         String
+  createdById    String
+  createdAt      DateTime       @default(now())
+
+  masjid       Masjid               @relation(fields: [masjidId], references: [id])
+  payment      Payment?             @relation(fields: [paymentId], references: [id])
+  contribution MonthlyContribution? @relation(fields: [contributionId], references: [id])
+
+  @@index([masjidId, createdAt])
+}
+
+// Append-only. Enforce with a DB trigger / revoked UPDATE,DELETE grants in Phase 6.
+model AuditLog {
+  id        String   @id @default(cuid())
+  masjidId  String?
+  actorId   String?
+  action    String   // e.g. PAYMENT_CREATED, PAYMENT_REVERSED
+  entity    String
+  entityId  String?
+  before    Json?
+  after     Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  masjid    Masjid?  @relation(fields: [masjidId], references: [id])
+
+  @@index([masjidId, createdAt])
+  @@index([entity, entityId])
+}
